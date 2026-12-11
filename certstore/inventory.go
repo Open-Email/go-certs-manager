@@ -252,6 +252,9 @@ func (inv *Inventory) onDemand(ctx context.Context) (map[string]bool, error) {
 	for _, h := range state.Hosts {
 		out[normalize(h)] = true
 	}
+	for _, h := range state.ServeOnly {
+		out[normalize(h)] = true
+	}
 	return out, nil
 }
 

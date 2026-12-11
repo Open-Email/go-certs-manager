@@ -269,6 +269,9 @@ func (m *Manager) maintainOnDemand(leader bool) {
 	// plan rather than of which host happened to come first.
 	var renewals, fresh []string
 	for _, host := range hosts {
+		if !m.canIssueName(host) {
+			continue
+		}
 		notAfter, have := m.certCache.leafNotAfter(host)
 		switch {
 		case !have:
@@ -293,6 +296,9 @@ func (m *Manager) maintainOnDemand(leader bool) {
 		ctx, cancel := context.WithTimeout(context.Background(), issueTimeout)
 		defer cancel()
 
+		if !m.canIssueName(host) {
+			return
+		}
 		// The pre-flight guards RENEWALS TOO. A renewal for a name that no
 		// longer points here cannot succeed, so the lookup is pure savings; and
 		// unlike a first issuance it is the case nothing else bounds. A hostname
@@ -331,6 +337,9 @@ func (m *Manager) maintainOnDemand(leader bool) {
 				m.logger.Warn("TLS: on-demand issuance skipped — cannot tell whether storage holds a certificate", "domain", host, "error", err)
 				return
 			}
+		}
+		if !m.canIssueName(host) {
+			return
 		}
 		// The new-order budget stays first-issuance only: renewals are bounded
 		// by certificate lifetime and must never be starved by an import.

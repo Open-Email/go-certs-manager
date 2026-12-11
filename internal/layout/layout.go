@@ -52,5 +52,6 @@ func CertDomain(name string) string { return strings.TrimSuffix(name, CompanionS
 // OnDemandState is the object at OnDemandHosts.
 type OnDemandState struct {
 	GeneratedAt int64    `json:"generated_at"`
-	Hosts       []string `json:"hosts"`
+	Hosts       []string `json:"hosts"` // older managers also use this field to decide which names to order
+	ServeOnly   []string `json:"serve_only,omitempty"`
 }

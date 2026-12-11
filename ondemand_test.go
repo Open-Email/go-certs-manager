@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -118,6 +119,122 @@ func TestOnDemand_LeaderPublishesFollowerConsumes(t *testing.T) {
 	}
 	if follower.onDemand.allows("b.acme.com") {
 		t.Fatal("released hostname still allowed on the follower")
+	}
+}
+
+func TestOnDemand_ServeOnlyKeepsExistingCertificateWithoutOrdering(t *testing.T) {
+	const existing = "mx.customer.example"
+	const missing = "mx.new.example"
+	const expired = "mx.expired.example"
+	ctx := context.Background()
+	ca := &countingCA{}
+	leader, backend := newRenewalManager(t, ca)
+	leader.challenges = NewChallengeServer(backend, "", nil)
+	leader.tlsConfig = leader.buildTLSConfig()
+
+	for name, expiresIn := range map[string]time.Duration{existing: 24 * time.Hour, expired: -time.Minute} {
+		key, err := leader.keyStore.LoadOrCreateCertKey(ctx, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chain, err := chainWithSerialNotAfter(key, name, 42, time.Now().Add(expiresIn))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := leader.certCache.Store(ctx, name, chain, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	policy := OnDemandPolicy{Issuable: []string{existing}}
+	leader.onDemand = newOnDemand(OnDemandConfig{
+		EnumeratePolicy: func(context.Context) (OnDemandPolicy, error) { return policy, nil },
+		ExpectedTarget:  "smtp.platform.example",
+		HandshakeWait:   20 * time.Millisecond,
+	}, backend, "")
+	leader.onDemand.refreshLeader(ctx, leader.logger)
+	if !leader.canIssueName(existing) {
+		t.Fatal("the hostname should start eligible for renewal")
+	}
+
+	// Supply a contradictory entry as well: the stricter policy must win,
+	// including for older readers of the published hosts field.
+	policy.ServeOnly = []string{existing, missing, expired}
+	leader.onDemand.refreshLeader(ctx, leader.logger)
+	body, err := readObject(ctx, backend, onDemandStateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var legacy struct{ Hosts []string }
+	if err := json.Unmarshal(body, &legacy); err != nil || len(legacy.Hosts) != 0 {
+		t.Fatalf("legacy followers must not see serve-only names in hosts: %s (%v)", body, err)
+	}
+
+	follower := newOnDemandManager(t, backend, false, OnDemandConfig{})
+	if err := follower.onDemand.refreshFollower(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	var preflights atomic.Int32
+	leader.onDemand.resolveFn = func(context.Context, string, string) string {
+		preflights.Add(1)
+		return ""
+	}
+	for _, node := range []*Manager{leader, follower} {
+		get := node.tlsConfig.GetCertificate
+		cert, err := get(&tls.ClientHelloInfo{ServerName: existing})
+		if err != nil || cert == nil || cert.Leaf.SerialNumber.Int64() != 42 {
+			t.Fatalf("node leader=%v did not serve the existing certificate: %v", node.isLeader(), err)
+		}
+		if node.canIssueName(existing) || !node.allowsName(existing) {
+			t.Fatalf("node leader=%v did not adopt the serving-only policy", node.isLeader())
+		}
+		for _, name := range []string{missing, expired} {
+			if _, err := get(&tls.ClientHelloInfo{ServerName: name}); !errors.Is(err, ErrCertificateUnavailable) {
+				t.Fatalf("node leader=%v served a missing or expired certificate for %s: %v", node.isLeader(), name, err)
+			}
+		}
+	}
+	leader.maintainOnDemand(true)
+	if got := preflights.Load(); got != 0 {
+		t.Fatalf("serve-only names reached the issuance pre-flight %d times", got)
+	}
+	if got := ca.orderedNames(); len(got) != 0 {
+		t.Fatalf("a handshake or maintenance ordered for serve-only hosts: %v", got)
+	}
+	leader.onDemand.orders.mu.Lock()
+	tokens := len(leader.onDemand.orders.events)
+	leader.onDemand.orders.mu.Unlock()
+	if got := tokens; got != 0 {
+		t.Fatalf("serve-only handshakes spent %d new-order tokens", got)
+	}
+}
+
+func TestOnDemand_ServeOnlyMissesAreThrottledAndChallengeIsRefused(t *testing.T) {
+	fs, err := storage.NewFilesystemBackend(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := &countingGetBackend{Backend: fs}
+	leader := newOnDemandManager(t, backend, true, OnDemandConfig{})
+	const name = "mx.customer.example"
+	leader.onDemand.store(nil, name)
+
+	get := leader.tlsConfig.GetCertificate
+	hello := &tls.ClientHelloInfo{ServerName: name}
+	for range 2 {
+		if _, err := get(hello); !errors.Is(err, ErrCertificateUnavailable) {
+			t.Fatalf("certificate miss: %v", err)
+		}
+	}
+	if backend.gets != 1 {
+		t.Fatalf("repeated certificate misses did %d reads, want 1", backend.gets)
+	}
+	hello.SupportedProtos = []string{"acme-tls/1"}
+	if _, err := get(hello); !errors.Is(err, ErrHostNotAllowed) {
+		t.Fatalf("ACME challenge for a name that may only be served: %v", err)
+	}
+	if backend.gets != 1 {
+		t.Fatalf("refused challenge did a storage read, total %d", backend.gets)
 	}
 }
 

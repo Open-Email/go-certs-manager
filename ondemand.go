@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -58,6 +59,12 @@ type OnDemandConfig struct {
 	// last published and only writes storage when it actually changed.
 	Enumerate func(ctx context.Context) ([]string, error)
 
+	// EnumeratePolicy is the leader's alternative to Enumerate when the
+	// authority distinguishes serving an existing certificate from issuance.
+	// When both are configured, EnumeratePolicy takes precedence. An error
+	// keeps the last good policy.
+	EnumeratePolicy func(ctx context.Context) (OnDemandPolicy, error)
+
 	// Interval between enumerations (leader) and allow-set refreshes
 	// (followers). Default 60s.
 	Interval time.Duration
@@ -92,6 +99,13 @@ type OnDemandConfig struct {
 	Resolver *net.Resolver
 }
 
+// OnDemandPolicy describes the certificates the manager may serve and order.
+// Configured domains are independent of this policy.
+type OnDemandPolicy struct {
+	Issuable  []string // may serve, issue and renew
+	ServeOnly []string // may serve a valid existing certificate; wins on overlap
+}
+
 // onDemandStateKey is the published allow-set: the leader writes it, followers
 // read it. Sharing it through storage rather than having every node call the
 // authority keeps credentials on one node, makes the fleet's view consistent,
@@ -121,7 +135,7 @@ type onDemand struct {
 	resolver *net.Resolver
 
 	// allow is swapped atomically so the handshake path reads it with no lock.
-	allow atomic.Pointer[map[string]struct{}]
+	allow atomic.Pointer[map[string]bool] // value is permission to issue
 
 	orders *tokenBucket
 
@@ -145,11 +159,11 @@ type onDemand struct {
 	lookupCNAME func(ctx context.Context, host string) (string, error)
 	lookupHost  func(ctx context.Context, host string) ([]string, error)
 
-	mu           sync.Mutex
-	published    string               // last set the leader wrote, joined — change detection
-	hasPublished bool                 // false until the first write, so an EMPTY set still lands
-	preflight    map[string]time.Time // hostname -> when its pre-flight may be retried
-	index        map[string]int64     // hostname -> leaf NotAfter (unix), follower diffing
+	mu                sync.Mutex
+	published         *OnDemandPolicy      // nil until the first successful write, even an empty policy
+	receivedAuthority bool                 // received the policy directly from the authority
+	preflight         map[string]time.Time // hostname -> when its pre-flight may be retried
+	index             map[string]int64     // hostname -> leaf NotAfter (unix), follower diffing
 }
 
 func newOnDemand(cfg OnDemandConfig, backend storage.Backend, prefix string) *onDemand {
@@ -177,8 +191,6 @@ func newOnDemand(cfg OnDemandConfig, backend storage.Backend, prefix string) *on
 	od.resolveFn = od.resolvesTo
 	od.lookupCNAME = resolver.LookupCNAME
 	od.lookupHost = resolver.LookupHost
-	empty := make(map[string]struct{})
-	od.allow.Store(&empty)
 	return od
 }
 
@@ -195,6 +207,11 @@ func (o *onDemand) allows(serverName string) bool {
 	return ok
 }
 
+func (o *onDemand) canIssue(serverName string) bool {
+	set := o.allow.Load()
+	return set != nil && (*set)[serverName]
+}
+
 // hosts returns the current allow-set as a sorted slice (maintenance ordering).
 func (o *onDemand) hosts() []string {
 	set := o.allow.Load()
@@ -209,11 +226,16 @@ func (o *onDemand) hosts() []string {
 	return out
 }
 
-func (o *onDemand) store(hosts []string) {
-	set := make(map[string]struct{}, len(hosts))
+func (o *onDemand) store(hosts []string, serveOnly ...string) {
+	set := make(map[string]bool, len(hosts)+len(serveOnly))
 	for _, h := range hosts {
 		if h = normalizeDomain(h); h != "" {
-			set[h] = struct{}{}
+			set[h] = true
+		}
+	}
+	for _, h := range serveOnly {
+		if h = normalizeDomain(h); h != "" {
+			set[h] = false
 		}
 	}
 	o.allow.Store(&set)
@@ -236,12 +258,18 @@ func (o *onDemand) store(hosts []string) {
 }
 
 // refreshLeader enumerates from the authority and publishes the result for the
-// followers. An enumeration error is logged and the previous set kept.
+// followers. An enumeration error is logged and the previous policy kept.
 func (o *onDemand) refreshLeader(ctx context.Context, logger interface{ Warn(string, ...any) }) {
-	if o.cfg.Enumerate == nil {
+	var policy OnDemandPolicy
+	var err error
+	switch {
+	case o.cfg.EnumeratePolicy != nil:
+		policy, err = o.cfg.EnumeratePolicy(ctx)
+	case o.cfg.Enumerate != nil:
+		policy.Issuable, err = o.cfg.Enumerate(ctx)
+	default:
 		return
 	}
-	hosts, err := o.cfg.Enumerate(ctx)
 	if err != nil {
 		// "Keep the previous set" is only a promise once there IS one. A leader
 		// that has just started holds nothing in memory, so an authority that
@@ -252,7 +280,7 @@ func (o *onDemand) refreshLeader(ctx context.Context, logger interface{ Warn(str
 		// That published object IS the last good set; a fresh leader reads it
 		// exactly as a follower would, and re-publishes once it can enumerate.
 		o.mu.Lock()
-		fresh := !o.hasPublished
+		fresh := !o.receivedAuthority
 		o.mu.Unlock()
 		if fresh {
 			if ferr := o.refreshFollower(ctx); ferr == nil {
@@ -263,31 +291,43 @@ func (o *onDemand) refreshLeader(ctx context.Context, logger interface{ Warn(str
 		logger.Warn("TLS: on-demand enumeration failed — keeping the previous allow-set", "error", err)
 		return
 	}
-	normalized := normalizeDomains(hosts)
-	sort.Strings(normalized)
-	o.store(normalized)
+	policy.Issuable = normalizeDomains(policy.Issuable)
+	policy.ServeOnly = normalizeDomains(policy.ServeOnly)
+	sort.Strings(policy.ServeOnly)
+	policy.Issuable = slices.DeleteFunc(policy.Issuable, func(host string) bool {
+		_, serveOnly := slices.BinarySearch(policy.ServeOnly, host)
+		return serveOnly
+	})
+	sort.Strings(policy.Issuable)
+	o.store(policy.Issuable, policy.ServeOnly...)
 
-	joined := strings.Join(normalized, "\n")
 	o.mu.Lock()
-	// `hasPublished` exists because the empty set and the never-written state
-	// have the same string. Without it a fleet whose last vanity hostname was
-	// released never publishes the emptying, and a follower (or a leader that
-	// restarts) keeps serving TLS for retired hostnames from a stale object,
-	// indefinitely.
-	unchanged := o.hasPublished && joined == o.published
-	o.published, o.hasPublished = joined, true
+	o.receivedAuthority = true
+	// Compare only with a successful write, so a failed publication retries
+	// even if the authority keeps returning the same policy.
+	unchanged := o.published != nil &&
+		slices.Equal(policy.Issuable, o.published.Issuable) &&
+		slices.Equal(policy.ServeOnly, o.published.ServeOnly)
 	o.mu.Unlock()
 	if unchanged {
 		return
 	}
-	body, err := json.Marshal(onDemandState{GeneratedAt: time.Now().Unix(), Hosts: normalized})
+	body, err := json.Marshal(onDemandState{
+		GeneratedAt: time.Now().Unix(),
+		Hosts:       policy.Issuable,
+		ServeOnly:   policy.ServeOnly,
+	})
 	if err != nil {
 		return
 	}
 	if err := o.backend.PutObject(ctx, o.key(onDemandStateKey), bytes.NewReader(body),
 		int64(len(body)), storage.PutOptions{ContentType: "application/json"}); err != nil {
 		logger.Warn("TLS: publishing the on-demand allow-set failed", "error", err)
+		return
 	}
+	o.mu.Lock()
+	o.published = &policy
+	o.mu.Unlock()
 }
 
 // refreshFollower reads the allow-set the leader published. Cheap by
@@ -302,7 +342,7 @@ func (o *onDemand) refreshFollower(ctx context.Context) error {
 	if err := json.Unmarshal(body, &state); err != nil {
 		return err
 	}
-	o.store(state.Hosts)
+	o.store(state.Hosts, state.ServeOnly...)
 	return nil
 }
 
