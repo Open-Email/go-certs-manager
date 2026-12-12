@@ -211,11 +211,12 @@ func TestDelete_RefusesACertificateInUseUnlessForced(t *testing.T) {
 	}{
 		{"configured", "mx.example.com", RoleConfigured},
 		{"on-demand", "mail.customer.example", RoleOnDemand},
+		{"serve-only", "mx.customer.example", RoleOnDemand},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t, "")
 			f.chain(tc.domain, fresh)
-			f.onDemand("mail.customer.example")
+			f.put(layout.OnDemandHosts, []byte(`{"hosts":["mail.customer.example"],"serve_only":["mx.customer.example"]}`))
 			inv := New(f.backend, "", []string{"mx.example.com"}, 0)
 			ctx := context.Background()
 

@@ -1,6 +1,7 @@
 package certmanager
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -9,13 +10,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Open-Email/go-certs-manager/storage"
+	"golang.org/x/crypto/acme"
 )
 
 // newOnDemandManager builds a serving-path Manager with a dynamic allow-set,
@@ -36,6 +40,7 @@ func newOnDemandManager(t *testing.T, backend storage.Backend, leader bool, cfg 
 		doneCh:        make(chan struct{}),
 	}
 	m.onDemand = newOnDemand(cfg, backend, "")
+	m.onDemand.isLeader = m.isLeader
 	m.tlsConfig = m.buildTLSConfig()
 	return m
 }
@@ -84,7 +89,7 @@ func TestOnDemand_LeaderPublishesFollowerConsumes(t *testing.T) {
 	follower := newOnDemandManager(t, backend, false, OnDemandConfig{})
 
 	ctx := context.Background()
-	leader.onDemand.refreshLeader(ctx, leader.logger)
+	leader.onDemand.refreshLeader(ctx, leader.logger, time.Second)
 	if err := follower.onDemand.refreshFollower(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +107,7 @@ func TestOnDemand_LeaderPublishesFollowerConsumes(t *testing.T) {
 	leader.onDemand.cfg.Enumerate = func(context.Context) ([]string, error) {
 		return nil, errors.New("control plane down")
 	}
-	leader.onDemand.refreshLeader(ctx, leader.logger)
+	leader.onDemand.refreshLeader(ctx, leader.logger, time.Second)
 	if !leader.onDemand.allows("a.acme.com") {
 		t.Fatal("a failed enumeration must not empty the allow-set")
 	}
@@ -112,12 +117,373 @@ func TestOnDemand_LeaderPublishesFollowerConsumes(t *testing.T) {
 	leader.onDemand.cfg.Enumerate = func(context.Context) ([]string, error) {
 		return []string{"a.acme.com"}, nil
 	}
-	leader.onDemand.refreshLeader(ctx, leader.logger)
+	leader.onDemand.refreshLeader(ctx, leader.logger, time.Second)
 	if err := follower.onDemand.refreshFollower(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if follower.onDemand.allows("b.acme.com") {
 		t.Fatal("released hostname still allowed on the follower")
+	}
+}
+
+type onDemandPolicyBackend struct {
+	storage.Backend
+	beforePut func()
+	afterPut  error
+}
+
+func (b *onDemandPolicyBackend) PutObject(ctx context.Context, key string, body io.Reader, size int64, opts storage.PutOptions) error {
+	if b.beforePut != nil {
+		b.beforePut()
+	}
+	if err := b.Backend.PutObject(ctx, key, body, size, opts); err != nil {
+		return err
+	}
+	return b.afterPut
+}
+
+func (b *onDemandPolicyBackend) GetObject(ctx context.Context, key string) (io.ReadCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return b.Backend.GetObject(ctx, key)
+}
+
+func TestOnDemand_RepublishesCurrentPolicyWhenLeadershipReturns(t *testing.T) {
+	ctx := context.Background()
+	backend, err := storage.NewFilesystemBackend(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const host = "mail.customer.example"
+	policy := OnDemandPolicy{ServeOnly: []string{host}}
+	config := OnDemandConfig{EnumeratePolicy: func(context.Context) (OnDemandPolicy, error) {
+		return policy, nil
+	}}
+	a := newOnDemandManager(t, backend, true, config)
+	b := newOnDemandManager(t, backend, false, config)
+	leader := a
+	a.isLeaderF = func() bool { return leader == a }
+	b.isLeaderF = func() bool { return leader == b }
+	a.refreshAllowSet()
+
+	leader = b
+	policy = OnDemandPolicy{Issuable: []string{host}}
+	b.refreshAllowSet()
+	a.refreshAllowSet() // follow B's newer publication
+	if !a.canIssueName(host) {
+		t.Fatal("old leader did not consume the replacement policy")
+	}
+
+	leader = a
+	policy = OnDemandPolicy{ServeOnly: []string{host}}
+	a.refreshAllowSet() // the authority came back to A's first result
+	if err := b.onDemand.refreshFollower(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !b.allowsName(host) || b.canIssueName(host) {
+		t.Fatal("the follower still sees the previous leader's issuance permission")
+	}
+}
+
+func TestOnDemand_RepublishesAfterUnacknowledgedWrite(t *testing.T) {
+	ctx := context.Background()
+	fs, err := storage.NewFilesystemBackend(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := &onDemandPolicyBackend{Backend: fs}
+	const host = "mail.customer.example"
+	policy := OnDemandPolicy{ServeOnly: []string{host}}
+	leader := newOnDemandManager(t, backend, true, OnDemandConfig{EnumeratePolicy: func(context.Context) (OnDemandPolicy, error) {
+		return policy, nil
+	}})
+	follower := newOnDemandManager(t, backend, false, OnDemandConfig{})
+	leader.refreshAllowSet()
+
+	backend.afterPut = context.DeadlineExceeded // the write lands, but the response is lost
+	policy = OnDemandPolicy{Issuable: []string{host}}
+	leader.refreshAllowSet()
+	if err := follower.onDemand.refreshFollower(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !follower.canIssueName(host) {
+		t.Fatal("the unacknowledged write did not reach shared storage")
+	}
+
+	backend.afterPut = nil
+	policy = OnDemandPolicy{ServeOnly: []string{host}}
+	leader.refreshAllowSet()
+	if err := follower.onDemand.refreshFollower(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !follower.allowsName(host) || follower.canIssueName(host) {
+		t.Fatal("the acknowledged policy did not replace the unacknowledged write")
+	}
+}
+
+func TestOnDemand_DemotedLeaderDoesNotPublish(t *testing.T) {
+	ctx := context.Background()
+	backend, err := storage.NewFilesystemBackend(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const host = "mail.customer.example"
+	current := newOnDemandManager(t, backend, true, OnDemandConfig{EnumeratePolicy: func(context.Context) (OnDemandPolicy, error) {
+		return OnDemandPolicy{ServeOnly: []string{host}}, nil
+	}})
+	old := newOnDemandManager(t, backend, true, OnDemandConfig{})
+	old.onDemand.cfg.EnumeratePolicy = func(context.Context) (OnDemandPolicy, error) {
+		old.isLeaderF = func() bool { return false }
+		current.refreshAllowSet()
+		return OnDemandPolicy{Issuable: []string{host}}, nil
+	}
+	old.refreshAllowSet()
+
+	state, err := current.onDemand.readPublishedPolicy(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(state.Hosts) != 0 || len(state.ServeOnly) != 1 || state.ServeOnly[0] != host {
+		t.Fatalf("demoted node overwrote the current leader's policy: %+v", state)
+	}
+	if old.allowsName(host) {
+		t.Fatal("the demoted node installed the result of its own obsolete poll")
+	}
+}
+
+func TestOnDemand_StalePutCannotOverwriteConcurrentPublication(t *testing.T) {
+	fs, err := storage.NewFilesystemBackend(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := &onDemandPolicyBackend{Backend: fs}
+	const host = "mail.customer.example"
+	peerPolicy := OnDemandPolicy{Issuable: []string{host}}
+	peer := newOnDemandManager(t, fs, true, OnDemandConfig{EnumeratePolicy: func(context.Context) (OnDemandPolicy, error) {
+		return peerPolicy, nil
+	}})
+	peer.refreshAllowSet()
+
+	stale := newOnDemandManager(t, backend, true, OnDemandConfig{EnumeratePolicy: func(context.Context) (OnDemandPolicy, error) {
+		return OnDemandPolicy{Issuable: []string{"old.customer.example"}}, nil
+	}})
+	backend.beforePut = func() {
+		// The old publisher already passed its last leadership check and
+		// is about to write. Another leader wins the write in that window.
+		peerPolicy = OnDemandPolicy{ServeOnly: []string{host}}
+		peer.refreshAllowSet()
+	}
+	stale.refreshAllowSet()
+	if !stale.allowsName(host) || stale.canIssueName(host) || stale.allowsName("old.customer.example") {
+		t.Fatal("the losing publisher did not adopt the newer shared policy")
+	}
+}
+
+func TestOnDemand_DeadlineLeavesTimeToReadPublishedPolicy(t *testing.T) {
+	ctx := context.Background()
+	fs, err := storage.NewFilesystemBackend(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := &onDemandPolicyBackend{Backend: fs}
+	const host = "mail.customer.example"
+	leader := newOnDemandManager(t, backend, true, OnDemandConfig{EnumeratePolicy: func(context.Context) (OnDemandPolicy, error) {
+		return OnDemandPolicy{ServeOnly: []string{host}}, nil
+	}})
+	leader.refreshAllowSet()
+	config := OnDemandConfig{EnumeratePolicy: func(ctx context.Context) (OnDemandPolicy, error) {
+		<-ctx.Done()
+		// Some authorities cannot be interrupted at the exact deadline.
+		return OnDemandPolicy{}, nil
+	}}
+	restarted := newOnDemandManager(t, backend, true, config)
+	restarted.onDemand.refreshLeader(ctx, restarted.logger, time.Millisecond)
+	if !restarted.allowsName(host) || restarted.canIssueName(host) {
+		t.Fatal("leader restart did not recover the published policy after its authority call timed out")
+	}
+
+	cancelled := newOnDemandManager(t, backend, true, config)
+	cancelledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	cancelled.onDemand.refreshLeader(cancelledCtx, cancelled.logger, time.Second)
+	if cancelled.allowsName(host) {
+		t.Fatal("transport ignored cancellation from the caller")
+	}
+}
+
+func TestOnDemand_ServeOnlyKeepsExistingCertificateWithoutOrdering(t *testing.T) {
+	const existing = "mx.customer.example"
+	const missing = "mx.new.example"
+	const expired = "mx.expired.example"
+	ctx := context.Background()
+	ca := &countingCA{}
+	leader, backend := newRenewalManager(t, ca)
+	leader.challenges = NewChallengeServer(backend, "", nil)
+	leader.tlsConfig = leader.buildTLSConfig()
+
+	for name, expiresIn := range map[string]time.Duration{existing: 24 * time.Hour, expired: -time.Minute} {
+		key, err := leader.keyStore.LoadOrCreateCertKey(ctx, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chain, err := chainWithSerialNotAfter(key, name, 42, time.Now().Add(expiresIn))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := leader.certCache.Store(ctx, name, chain, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	policy := OnDemandPolicy{Issuable: []string{existing}}
+	leader.onDemand = newOnDemand(OnDemandConfig{
+		EnumeratePolicy: func(context.Context) (OnDemandPolicy, error) { return policy, nil },
+		ExpectedTarget:  "smtp.platform.example",
+		HandshakeWait:   20 * time.Millisecond,
+	}, backend, "")
+	leader.onDemand.refreshLeader(ctx, leader.logger, time.Second)
+	if !leader.canIssueName(existing) {
+		t.Fatal("the hostname should start eligible for renewal")
+	}
+
+	// Supply a contradictory entry as well: the stricter policy must win,
+	// including for older readers of the published hosts field.
+	policy.ServeOnly = []string{existing, missing, expired}
+	leader.onDemand.refreshLeader(ctx, leader.logger, time.Second)
+	body, err := readObject(ctx, backend, onDemandStateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var legacy struct{ Hosts []string }
+	if err := json.Unmarshal(body, &legacy); err != nil || len(legacy.Hosts) != 0 {
+		t.Fatalf("legacy followers must not see serve-only names in hosts: %s (%v)", body, err)
+	}
+
+	follower := newOnDemandManager(t, backend, false, OnDemandConfig{})
+	if err := follower.onDemand.refreshFollower(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	var preflights atomic.Int32
+	leader.onDemand.resolveFn = func(context.Context, string, string) string {
+		preflights.Add(1)
+		return ""
+	}
+	for _, node := range []*Manager{leader, follower} {
+		get := node.tlsConfig.GetCertificate
+		cert, err := get(&tls.ClientHelloInfo{ServerName: existing})
+		if err != nil || cert == nil || cert.Leaf.SerialNumber.Int64() != 42 {
+			t.Fatalf("node leader=%v did not serve the existing certificate: %v", node.isLeader(), err)
+		}
+		if node.canIssueName(existing) || !node.allowsName(existing) {
+			t.Fatalf("node leader=%v did not adopt the serving-only policy", node.isLeader())
+		}
+		for _, name := range []string{missing, expired} {
+			if _, err := get(&tls.ClientHelloInfo{ServerName: name}); !errors.Is(err, ErrCertificateUnavailable) {
+				t.Fatalf("node leader=%v served a missing or expired certificate for %s: %v", node.isLeader(), name, err)
+			}
+		}
+	}
+	leader.maintainOnDemand(true)
+	if got := preflights.Load(); got != 0 {
+		t.Fatalf("serve-only names reached the issuance pre-flight %d times", got)
+	}
+	if got := ca.orderedNames(); len(got) != 0 {
+		t.Fatalf("a handshake or maintenance ordered for serve-only hosts: %v", got)
+	}
+	leader.onDemand.orders.mu.Lock()
+	tokens := len(leader.onDemand.orders.events)
+	leader.onDemand.orders.mu.Unlock()
+	if got := tokens; got != 0 {
+		t.Fatalf("serve-only handshakes spent %d new-order tokens", got)
+	}
+}
+
+func TestOnDemand_ServeOnlyMissesAreThrottledAndChallengeIsRefused(t *testing.T) {
+	fs, err := storage.NewFilesystemBackend(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := &countingGetBackend{Backend: fs}
+	leader := newOnDemandManager(t, backend, true, OnDemandConfig{})
+	const name = "mx.customer.example"
+	leader.onDemand.store(nil, name)
+
+	get := leader.tlsConfig.GetCertificate
+	hello := &tls.ClientHelloInfo{ServerName: name}
+	for range 2 {
+		if _, err := get(hello); !errors.Is(err, ErrCertificateUnavailable) {
+			t.Fatalf("certificate miss: %v", err)
+		}
+	}
+	if backend.gets != 1 {
+		t.Fatalf("repeated certificate misses did %d reads, want 1", backend.gets)
+	}
+	hello.SupportedProtos = []string{"acme-tls/1"}
+	if _, err := get(hello); !errors.Is(err, ErrHostNotAllowed) {
+		t.Fatalf("ACME challenge for a name that may only be served: %v", err)
+	}
+	if backend.gets != 1 {
+		t.Fatalf("refused challenge did a storage read, total %d", backend.gets)
+	}
+}
+
+func TestOnDemand_FollowerServesStagedALPNTokenBeforePolicyRefresh(t *testing.T) {
+	fs, err := storage.NewFilesystemBackend(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const name = "mx.customer.example"
+	policy := OnDemandPolicy{ServeOnly: []string{name}}
+	leader := newOnDemandManager(t, fs, true, OnDemandConfig{
+		EnumeratePolicy: func(context.Context) (OnDemandPolicy, error) { return policy, nil },
+	})
+	backend := &countingGetBackend{Backend: fs}
+	follower := newOnDemandManager(t, backend, false, OnDemandConfig{})
+	leader.refreshAllowSet()
+	follower.refreshAllowSet()
+
+	get := follower.tlsConfig.GetCertificate
+	hello := &tls.ClientHelloInfo{ServerName: name, SupportedProtos: []string{acme.ALPNProto}}
+	reads := backend.gets
+	if _, err := get(hello); !errors.Is(err, ErrCertificateUnavailable) {
+		t.Fatalf("follower without a staged token: %v", err)
+	}
+	if backend.gets != reads+1 {
+		t.Fatalf("ALPN for a known serving-only name did %d reads, want 1", backend.gets-reads)
+	}
+
+	// The policy and challenge become visible through separate reads. The
+	// follower intentionally has not polled the new policy yet.
+	policy = OnDemandPolicy{Issuable: []string{name}}
+	leader.refreshAllowSet()
+	if !leader.canIssueName(name) || !follower.allowsName(name) || follower.canIssueName(name) {
+		t.Fatal("expected the leader to allow issuance and the follower to remain serving-only")
+	}
+	token := tokenCert(t, name)
+	if err := leader.challenges.PutALPN(name, token); err != nil {
+		t.Fatal(err)
+	}
+	got, err := get(hello)
+	if err != nil || got == nil || len(got.Certificate) == 0 || !bytes.Equal(got.Certificate[0], token.Certificate[0]) {
+		t.Fatalf("follower did not return the shared challenge after a prior miss: %v", err)
+	}
+
+	// An ordinary client offering another protocol must not see the challenge
+	// certificate, even when one is present in shared storage for its name.
+	if cert, err := get(&tls.ClientHelloInfo{
+		ServerName: name, SupportedProtos: []string{acme.ALPNProto, "smtp"},
+	}); cert != nil || !errors.Is(err, ErrCertificateUnavailable) {
+		t.Fatalf("mixed ALPN protocols reached the challenge path: %v", err)
+	}
+
+	reads = backend.gets
+	hello.ServerName = "unrelated.customer.example"
+	if _, err := get(hello); !errors.Is(err, ErrHostNotAllowed) {
+		t.Fatalf("follower ALPN for an unrelated name: %v", err)
+	}
+	if backend.gets != reads {
+		t.Fatalf("ALPN for an unrelated name did %d storage reads", backend.gets-reads)
 	}
 }
 
@@ -321,7 +687,7 @@ func TestOnDemand_PublishesAnEmptySet(t *testing.T) {
 	follower := newOnDemand(OnDemandConfig{}, backend, "")
 	ctx := context.Background()
 
-	leader.refreshLeader(ctx, slog.Default())
+	leader.refreshLeader(ctx, slog.Default(), time.Second)
 	if err := follower.refreshFollower(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -330,7 +696,7 @@ func TestOnDemand_PublishesAnEmptySet(t *testing.T) {
 	}
 
 	hosts = nil
-	leader.refreshLeader(ctx, slog.Default())
+	leader.refreshLeader(ctx, slog.Default(), time.Second)
 	if err := follower.refreshFollower(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -521,7 +887,7 @@ func TestOnDemand_FreshLeaderFallsBackToPublishedSet(t *testing.T) {
 	previous := newOnDemand(OnDemandConfig{
 		Enumerate: func(context.Context) ([]string, error) { return []string{"a.acme.com"}, nil },
 	}, backend, "")
-	previous.refreshLeader(ctx, slog.Default())
+	previous.refreshLeader(ctx, slog.Default(), time.Second)
 
 	down := errors.New("control plane down")
 	restarted := newOnDemand(OnDemandConfig{
@@ -530,7 +896,7 @@ func TestOnDemand_FreshLeaderFallsBackToPublishedSet(t *testing.T) {
 	if restarted.allows("a.acme.com") {
 		t.Fatal("precondition: a fresh process holds no set")
 	}
-	restarted.refreshLeader(ctx, slog.Default())
+	restarted.refreshLeader(ctx, slog.Default(), time.Second)
 	if !restarted.allows("a.acme.com") {
 		t.Fatal("a fresh leader with an unreachable authority must serve the published set")
 	}
@@ -539,7 +905,7 @@ func TestOnDemand_FreshLeaderFallsBackToPublishedSet(t *testing.T) {
 	// changed set is published for the followers, even though this process
 	// never published before.
 	restarted.cfg.Enumerate = func(context.Context) ([]string, error) { return []string{"b.acme.com"}, nil }
-	restarted.refreshLeader(ctx, slog.Default())
+	restarted.refreshLeader(ctx, slog.Default(), time.Second)
 	if restarted.allows("a.acme.com") || !restarted.allows("b.acme.com") {
 		t.Fatal("a successful enumeration must replace the fallback set")
 	}
