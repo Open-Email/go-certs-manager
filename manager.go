@@ -692,14 +692,20 @@ func (m *Manager) awaitCertificate(domain string, limit time.Duration) (*tls.Cer
 // requestIssue triggers asynchronous issuance for a domain on the leader,
 // deduplicated so repeated handshakes don't spawn duplicate issuance goroutines.
 //
-// For an ON-DEMAND hostname it enforces the SAME two guards the maintenance
-// loop does, and that is not defensive duplication — it is the difference
-// between a budget and a suggestion. A handshake is triggered by ANYONE who can
-// open a TCP connection and send an SNI, so without them a bulk onboarding (or
-// a client that simply connects early) drives one CA order per hostname within
+// For an ON-DEMAND hostname it enforces the SAME guards the maintenance loop
+// does, and that is not defensive duplication — it is the difference between a
+// budget and a suggestion. A handshake is triggered by ANYONE who can open a
+// TCP connection and send an SNI, so without them a bulk onboarding (or a
+// client that simply connects early) drives one CA order per hostname within
 // minutes, exhausts the account-wide new-order limit, and takes RENEWALS for
 // existing customers down with it — the exact outcome MaxNewOrdersPerHour
 // exists to prevent.
+//
+// The retry budget is asked BEFORE a new-order token is taken. issueWithKey
+// asks it again, but only after the token is spent, so a name past its budget
+// (orders that keep failing, or a CA rate limit) spent one token per handshake
+// for an order that was never placed, and a busy one emptied the node's
+// budget for every other name's first certificate (issue #6).
 func (m *Manager) requestIssue(domain string, onDemandHost bool) {
 	domain = strings.ToLower(domain)
 	if _, inFlight := m.issuing.LoadOrStore(domain, struct{}{}); inFlight {
@@ -711,6 +717,12 @@ func (m *Manager) requestIssue(domain string, onDemandHost bool) {
 		defer cancel()
 		if onDemandHost && m.onDemand != nil {
 			if !m.canIssueName(domain) {
+				return
+			}
+			// Ahead of the pre-flight too: it caches only failures, so a name
+			// that resolves would cost a DNS lookup per handshake for nothing.
+			if wait, ok := m.retries.allow(domain); !ok {
+				m.logger.Debug("TLS: handshake issuance skipped — retry budget exhausted", "domain", domain, "retry_in", wait.Round(time.Second))
 				return
 			}
 			if ok, reason := m.onDemand.preflightOK(ctx, domain); !ok {

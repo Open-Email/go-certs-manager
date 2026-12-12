@@ -341,6 +341,17 @@ func (m *Manager) maintainOnDemand(leader bool) {
 		if !m.canIssueName(host) {
 			return
 		}
+		// A first issuance past its retry budget would spend a new-order token
+		// and then be refused by issueWithKey without reaching the CA, on every
+		// tick (issue #6). Asked here, after the storage look above, because
+		// adopting a stored chain orders nothing and must not wait for the
+		// budget. A renewal spends no token, and issueWithKey still refuses it.
+		if !isRenewal {
+			if wait, ok := m.retries.allow(host); !ok {
+				m.logger.Info("TLS: on-demand issuance deferred — retry budget exhausted", "domain", host, "retry_in", wait.Round(time.Second))
+				return
+			}
+		}
 		// The new-order budget stays first-issuance only: renewals are bounded
 		// by certificate lifetime and must never be starved by an import.
 		if !isRenewal && !m.onDemand.orders.take() {
