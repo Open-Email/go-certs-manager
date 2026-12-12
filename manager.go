@@ -307,6 +307,7 @@ func NewManager(ctx context.Context, cfg *Config, backend storage.Backend, prefi
 	}
 	if cfg.OnDemand != nil {
 		m.onDemand = newOnDemand(*cfg.OnDemand, backend, prefix)
+		m.onDemand.isLeader = m.isLeader
 	}
 	if local != nil {
 		m.useLocalCopy(local)
@@ -349,11 +350,11 @@ func (m *Manager) refreshAllowSetIfConfigured(ctx context.Context) {
 	if m.onDemand == nil {
 		return
 	}
-	loadCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	loadCtx, cancel := context.WithTimeout(ctx, onDemandStorageTimeout)
 	defer cancel()
 	if m.isLeader() {
 		m.onDemand.hydrateIndex(loadCtx)
-		m.onDemand.refreshLeader(loadCtx, m.logger)
+		m.onDemand.refreshLeader(ctx, m.logger, 15*time.Second)
 		return
 	}
 	if err := m.onDemand.refreshFollower(loadCtx); err != nil {
