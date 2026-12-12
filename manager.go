@@ -43,8 +43,8 @@ type Config struct {
 
 	// OnDemand, when set, adds a DYNAMIC allow-set on top of the static
 	// LetsEncrypt.Domains whitelist: hostnames enumerated from an external
-	// authority (a multi-tenant control plane) are served and renewed exactly
-	// like configured ones, without a config change or a restart.
+	// authority (a multi-tenant control plane) can be served and renewed without
+	// a config change or a restart. The authority may restrict a name to serving.
 	//
 	// The static list keeps its meaning — those are the platform's own names,
 	// always allowed, never dependent on the control plane being reachable. See
@@ -307,6 +307,7 @@ func NewManager(ctx context.Context, cfg *Config, backend storage.Backend, prefi
 	}
 	if cfg.OnDemand != nil {
 		m.onDemand = newOnDemand(*cfg.OnDemand, backend, prefix)
+		m.onDemand.isLeader = m.isLeader
 	}
 	if local != nil {
 		m.useLocalCopy(local)
@@ -349,11 +350,11 @@ func (m *Manager) refreshAllowSetIfConfigured(ctx context.Context) {
 	if m.onDemand == nil {
 		return
 	}
-	loadCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	loadCtx, cancel := context.WithTimeout(ctx, onDemandStorageTimeout)
 	defer cancel()
 	if m.isLeader() {
 		m.onDemand.hydrateIndex(loadCtx)
-		m.onDemand.refreshLeader(loadCtx, m.logger)
+		m.onDemand.refreshLeader(ctx, m.logger, 15*time.Second)
 		return
 	}
 	if err := m.onDemand.refreshFollower(loadCtx); err != nil {
@@ -395,13 +396,13 @@ func (m *Manager) buildTLSConfig() *tls.Config {
 
 		serverName = strings.ToLower(serverName) // RFC 4343: DNS names are case-insensitive
 
-		// TLS-ALPN-01 challenge: the CA negotiates only "acme-tls/1" and expects
-		// the in-memory token certificate. The allow-list comes first: a
-		// validation can only be in progress for a name this node may serve, and
-		// the lookup for any other name is a storage read anyone can trigger with
-		// one ClientHello.
+		// The leader stages the TLS-ALPN-01 token in shared storage before
+		// asking the CA to validate. A follower may still have the previous
+		// serving-only policy when the CA arrives, so it may read the token
+		// for any name it already serves. That cannot start an order. Unknown
+		// names on any node and serving-only names on the leader cost no I/O.
 		if isALPNChallenge(hello) {
-			if !m.allowsName(serverName) {
+			if !m.canIssueName(serverName) && (!m.allowsName(serverName) || m.isLeader()) {
 				return nil, fmt.Errorf("%w: %s", ErrHostNotAllowed, serverName)
 			}
 			if cert, ok := m.challenges.GetALPN(serverName); ok {
@@ -540,6 +541,12 @@ func (m *Manager) allowsName(serverName string) bool {
 	return m.onDemand != nil && m.onDemand.allows(serverName)
 }
 
+// canIssueName reports whether automatic issuance is allowed by the current
+// policy. The configured platform names keep their own authority.
+func (m *Manager) canIssueName(serverName string) bool {
+	return m.domainSet[serverName] || m.onDemand != nil && m.onDemand.canIssue(serverName)
+}
+
 // getCertificate serves a cached cert. It NEVER runs the ACME flow inline on the
 // handshake goroutine: a leader cache miss kicks asynchronous issuance and returns
 // "unavailable" immediately (the sending MTA retries; maintenance fills the cache),
@@ -554,16 +561,25 @@ func (m *Manager) allowsName(serverName string) bool {
 // timeout rather than the fleet's handshake capacity, and only for names the
 // allow-set already vouched for.
 func (m *Manager) getCertificate(domain string, onDemandHost bool) (*tls.Certificate, error) {
-	if cert, ok := m.certCache.Get(domain); ok {
+	canIssue := !onDemandHost || m.canIssueName(domain)
+	usable := func(cert *tls.Certificate) bool {
+		if canIssue {
+			return true
+		}
+		now := time.Now()
+		return cert.Leaf != nil && !now.Before(cert.Leaf.NotBefore) && now.Before(cert.Leaf.NotAfter) &&
+			cert.Leaf.VerifyHostname(domain) == nil
+	}
+	if cert, ok := m.certCache.Get(domain); ok && usable(cert) {
 		return cert, nil
 	}
 
 	wait := time.Duration(0)
-	if onDemandHost && m.onDemand != nil {
+	if onDemandHost && m.onDemand != nil && canIssue {
 		wait = m.onDemand.cfg.HandshakeWait
 	}
 
-	if m.isLeader() {
+	if m.isLeader() && canIssue {
 		// An on-demand hostname is not in preload() (the static list is), so a
 		// leader that just restarted has a perfectly good certificate in storage
 		// and nothing in memory. Ordering a new one for it would spend a CA order
@@ -592,7 +608,8 @@ func (m *Manager) getCertificate(domain string, onDemandHost bool) (*tls.Certifi
 		return nil, fmt.Errorf("%w: issuance in progress for %s", ErrCertificateUnavailable, domain)
 	}
 
-	// Follower: dedup concurrent handshakes and throttle storage reads. The lock
+	// Followers and serve-only names only read storage on a miss. Dedup
+	// concurrent handshakes and throttle those reads. The lock
 	// is held only across the STORAGE READ, never across the wait below — ten
 	// connections to one not-yet-issued hostname would otherwise queue on it and
 	// the tenth would wait ten times the bound, long past any client's patience,
@@ -601,7 +618,7 @@ func (m *Manager) getCertificate(domain string, onDemandHost bool) (*tls.Certifi
 	cert, err := func() (*tls.Certificate, error) {
 		unlock := m.refreshing.lock(domain)
 		defer unlock()
-		if cert, ok := m.certCache.Get(domain); ok { // populated while we waited
+		if cert, ok := m.certCache.Get(domain); ok && usable(cert) { // populated while we waited
 			return cert, nil
 		}
 		if m.certCache.recentMiss(domain) {
@@ -612,7 +629,11 @@ func (m *Manager) getCertificate(domain string, onDemandHost bool) (*tls.Certifi
 		cert, err := m.certCache.Refresh(ctx, domain)
 		if err != nil {
 			m.certCache.noteMiss(domain)
-			return nil, fmt.Errorf("%w: %s not yet available (follower): %v", ErrCertificateUnavailable, domain, err)
+			return nil, fmt.Errorf("%w: %s not available in storage: %v", ErrCertificateUnavailable, domain, err)
+		}
+		if !usable(cert) {
+			m.certCache.noteMiss(domain)
+			return nil, fmt.Errorf("%w: no valid certificate for %s", ErrCertificateUnavailable, domain)
 		}
 		return cert, nil
 	}()
@@ -689,8 +710,14 @@ func (m *Manager) requestIssue(domain string, onDemandHost bool) {
 		ctx, cancel := context.WithTimeout(context.Background(), issueTimeout)
 		defer cancel()
 		if onDemandHost && m.onDemand != nil {
+			if !m.canIssueName(domain) {
+				return
+			}
 			if ok, reason := m.onDemand.preflightOK(ctx, domain); !ok {
 				m.logger.Debug("TLS: handshake issuance skipped — DNS pre-flight", "domain", domain, "reason", reason)
+				return
+			}
+			if !m.canIssueName(domain) {
 				return
 			}
 			if !m.onDemand.orders.take() {
@@ -739,6 +766,10 @@ func (m *Manager) obtain(ctx context.Context, domain string) (*tls.Certificate, 
 // retry budget still apply, so a forced order is serialized and bounded like
 // any other.
 func (m *Manager) issueWithKey(ctx context.Context, domain string, certKey crypto.Signer, force bool) (*tls.Certificate, error) {
+	hostname := layout.CertDomain(domain) // a static RSA companion uses its own storage name
+	if m.onDemand != nil && !m.canIssueName(hostname) {
+		return nil, fmt.Errorf("%w: issuance is no longer allowed for %s", ErrHostNotAllowed, domain)
+	}
 	if wait, ok := m.retries.allow(domain); !ok {
 		return nil, fmt.Errorf("issuance retry budget exhausted for %s (max %d failed attempts per hour, protecting CA rate limits); next attempt allowed in %s",
 			domain, m.retries.max, wait.Round(time.Second))
@@ -786,6 +817,11 @@ func (m *Manager) issueWithKey(ctx context.Context, domain string, certKey crypt
 	if err != nil {
 		m.retries.recordFailure(domain)
 		return nil, err
+	}
+	// The name may have lost issuance permission while waiting for a lease or
+	// loading a key or chain. Read the latest policy before contacting the CA.
+	if m.onDemand != nil && !m.canIssueName(hostname) {
+		return nil, fmt.Errorf("%w: issuance is no longer allowed for %s", ErrHostNotAllowed, domain)
 	}
 	chainPEM, err := issuer.Issue(ctx, domain, certKey)
 	if err != nil {

@@ -40,6 +40,7 @@ func storedKey(t *testing.T, b storage.Backend, name string) bool {
 // filed under.
 func TestCompanion_LeaderIssuesAnRSACertificateNextToTheECDSAOne(t *testing.T) {
 	m, ca, backend := newCompanionLeader(t)
+	m.onDemand = newOnDemand(OnDemandConfig{}, backend, "")
 
 	m.maintainOnce()
 
