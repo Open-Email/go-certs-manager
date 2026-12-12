@@ -1,6 +1,7 @@
 package certmanager
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Open-Email/go-certs-manager/storage"
+	"golang.org/x/crypto/acme"
 )
 
 // newOnDemandManager builds a serving-path Manager with a dynamic allow-set,
@@ -423,6 +425,65 @@ func TestOnDemand_ServeOnlyMissesAreThrottledAndChallengeIsRefused(t *testing.T)
 	}
 	if backend.gets != 1 {
 		t.Fatalf("refused challenge did a storage read, total %d", backend.gets)
+	}
+}
+
+func TestOnDemand_FollowerServesStagedALPNTokenBeforePolicyRefresh(t *testing.T) {
+	fs, err := storage.NewFilesystemBackend(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const name = "mx.customer.example"
+	policy := OnDemandPolicy{ServeOnly: []string{name}}
+	leader := newOnDemandManager(t, fs, true, OnDemandConfig{
+		EnumeratePolicy: func(context.Context) (OnDemandPolicy, error) { return policy, nil },
+	})
+	backend := &countingGetBackend{Backend: fs}
+	follower := newOnDemandManager(t, backend, false, OnDemandConfig{})
+	leader.refreshAllowSet()
+	follower.refreshAllowSet()
+
+	get := follower.tlsConfig.GetCertificate
+	hello := &tls.ClientHelloInfo{ServerName: name, SupportedProtos: []string{acme.ALPNProto}}
+	reads := backend.gets
+	if _, err := get(hello); !errors.Is(err, ErrCertificateUnavailable) {
+		t.Fatalf("follower without a staged token: %v", err)
+	}
+	if backend.gets != reads+1 {
+		t.Fatalf("ALPN for a known serving-only name did %d reads, want 1", backend.gets-reads)
+	}
+
+	// The policy and challenge become visible through separate reads. The
+	// follower intentionally has not polled the new policy yet.
+	policy = OnDemandPolicy{Issuable: []string{name}}
+	leader.refreshAllowSet()
+	if !leader.canIssueName(name) || !follower.allowsName(name) || follower.canIssueName(name) {
+		t.Fatal("expected the leader to allow issuance and the follower to remain serving-only")
+	}
+	token := tokenCert(t, name)
+	if err := leader.challenges.PutALPN(name, token); err != nil {
+		t.Fatal(err)
+	}
+	got, err := get(hello)
+	if err != nil || got == nil || len(got.Certificate) == 0 || !bytes.Equal(got.Certificate[0], token.Certificate[0]) {
+		t.Fatalf("follower did not return the shared challenge after a prior miss: %v", err)
+	}
+
+	// An ordinary client offering another protocol must not see the challenge
+	// certificate, even when one is present in shared storage for its name.
+	if cert, err := get(&tls.ClientHelloInfo{
+		ServerName: name, SupportedProtos: []string{acme.ALPNProto, "smtp"},
+	}); cert != nil || !errors.Is(err, ErrCertificateUnavailable) {
+		t.Fatalf("mixed ALPN protocols reached the challenge path: %v", err)
+	}
+
+	reads = backend.gets
+	hello.ServerName = "unrelated.customer.example"
+	if _, err := get(hello); !errors.Is(err, ErrHostNotAllowed) {
+		t.Fatalf("follower ALPN for an unrelated name: %v", err)
+	}
+	if backend.gets != reads {
+		t.Fatalf("ALPN for an unrelated name did %d storage reads", backend.gets-reads)
 	}
 }
 

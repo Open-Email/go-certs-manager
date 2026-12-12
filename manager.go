@@ -396,13 +396,13 @@ func (m *Manager) buildTLSConfig() *tls.Config {
 
 		serverName = strings.ToLower(serverName) // RFC 4343: DNS names are case-insensitive
 
-		// TLS-ALPN-01 challenge: the CA negotiates only "acme-tls/1" and expects
-		// the in-memory token certificate. The allow-list comes first: a
-		// validation is only allowed for a name this node may order for, and
-		// the lookup for any other name is a storage read anyone can trigger with
-		// one ClientHello.
+		// The leader stages the TLS-ALPN-01 token in shared storage before
+		// asking the CA to validate. A follower may still have the previous
+		// serving-only policy when the CA arrives, so it may read the token
+		// for any name it already serves. That cannot start an order. Unknown
+		// names on any node and serving-only names on the leader cost no I/O.
 		if isALPNChallenge(hello) {
-			if !m.canIssueName(serverName) {
+			if !m.canIssueName(serverName) && (!m.allowsName(serverName) || m.isLeader()) {
 				return nil, fmt.Errorf("%w: %s", ErrHostNotAllowed, serverName)
 			}
 			if cert, ok := m.challenges.GetALPN(serverName); ok {
